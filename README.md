@@ -63,5 +63,17 @@ git clone https://github.com/your-name/llamaindex-resume-analyzer-v2.git
 cd llamaindex-resume-analyzer-v2
 
 
-2. Initialize the environment using uv
-Shell
+### 2. Initialize the environment using uv
+uv sync
+
+### 3. Create ENV
+ - create .env file with OPENAI_API_KEY=...
+
+### 4. Launch the Streamlit interface:
+```bash
+uv run streamlit run app.py 
+
+### 5. Default address:
+http://localhost:8501
+
+---
