@@ -3,7 +3,7 @@ from ingestion.pipeline import run_pipeline, extract_candidate_info, summarize_e
 
 st.set_page_config(page_title="Resume Screening App with LlamaIndex", layout="wide")
 
-# CSS for cards and headers
+# Custom CSS
 st.markdown(
     """
 <style>
@@ -24,125 +24,141 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Keep a counter to control when cache should be invalidated for forced reindexing
+# Counter for force reindex
 if "rebuild_counter" not in st.session_state:
     st.session_state["rebuild_counter"] = 0
 
 
 @st.cache_resource
 def load_index(revision: int = 0):
-    """
-    Load (or reuse) the vector store index and cached documents.
-    If revision > 0, trigger force reindex to rebuild embeddings and cache.
-    """
-    st.info("⏳ Loading index and resumes (first run may take a few minutes).")
+    """Load or reuse the index. Force reindex if revision > 0."""
+    st.info("⏳ Loading index and resumes (first run may take several minutes)…")
     force = revision > 0
     return run_pipeline(force_reindex=force)
 
 
-st.title("📄 Resume Screening App powered by LlamaIndex")
-st.markdown("---")
-
-# Sidebar: controls
+# ---------------------------
+# Sidebar
+# ---------------------------
 with st.sidebar:
     st.header("⚙️ Controls")
     if st.button("🔄 Rebuild index (full reindex)"):
         st.session_state["rebuild_counter"] += 1
         st.rerun()
 
-# Load index and documents (cached across reruns)
+# ---------------------------
+# Main load
+# ---------------------------
 index, documents = load_index(st.session_state["rebuild_counter"])
 engine = index.as_query_engine()
 
-# Two tabs: Search and Browse
-tab1, tab2 = st.tabs(["🔍 Search Resumes", "👥 Browse All Candidates"])
+st.title("📄 Resume Screening App powered by LlamaIndex")
+st.markdown("---")
 
+tab1, tab2 = st.tabs(["🔍 Search Resumes", "👥 Browse Candidates"])
+
+# ============================================================
+# TAB 1 — Search
+# ============================================================
 with tab1:
-    st.subheader("Search across resume embeddings")
+    st.subheader("Search in resume embeddings")
+
     query = st.text_input(
         "Enter search query:",
-        placeholder="e.g., 'Python developer with 5 years experience'",
+        placeholder="e.g. Senior Python developer with ML experience",
     )
+
     if query:
         try:
             response = engine.query(query)
 
-            st.info(f"Query: {query}")
             st.markdown("### Answer")
-            # Prefer Response.response; fallback to str(response) if not available
             try:
                 st.write(response.response)
             except Exception:
                 st.write(str(response))
 
-            # Show retrieved source nodes
+            # Sources
             try:
                 nodes = response.source_nodes or []
             except Exception:
                 nodes = []
 
             if nodes:
-                with st.expander(f"📚 Sources ({len(nodes)} retrieved chunks)"):
+                with st.expander(f"📚 Retrieved chunks ({len(nodes)})"):
                     for i, node in enumerate(nodes, 1):
-                        score = node.score
-                        score_str = f"{score:.4f}" if isinstance(score, (int, float)) else "N/A"
-                        md = node.metadata or {}
+                        try:
+                            score = node.score
+                        except Exception:
+                            score = None
+
+                        score_str = f"{score:.4f}" if isinstance(score, float) else "N/A"
+
+                        meta = node.metadata or {}
                         source_name = (
-                            md.get("file_name")
-                            or md.get("source")
-                            or md.get("document_id")
+                            meta.get("file_name")
+                            or meta.get("source")
+                            or meta.get("document_id")
                             or "Unknown"
                         )
-                        ctx = node.text or ""
-                        st.markdown(f"**Source {i}** — Score: `{score_str}` — File: `{source_name}`")
-                        st.markdown("> " + (ctx[:500] + "..." if len(ctx) > 500 else ctx))
-                        st.divider()
-        except Exception as e:
-            st.error(f"Error querying: {str(e)}")
 
+                        text_fragment = node.text or ""
+
+                        st.markdown(f"**Source {i}** — Score `{score_str}` — File: `{source_name}`")
+                        st.markdown("> " + (text_fragment[:500] + "..." if len(text_fragment) > 500 else text_fragment))
+                        st.divider()
+
+        except Exception as e:
+            st.error(f"Error executing query: {str(e)}")
+
+# ============================================================
+# TAB 2 — Browse
+# ============================================================
 with tab2:
-    st.subheader("Browse All Candidate Profiles")
+    st.subheader("Browse all candidates")
 
     if not documents:
-        st.warning("No resume documents found. Please check the data/resumes directory.")
+        st.warning("No resumes found in data/resumes/")
     else:
         st.info(f"Total resumes loaded: {len(documents)}")
 
         for idx, doc in enumerate(documents, 1):
-            # Access text and metadata directly
             text = doc.text or ""
-            md = doc.metadata or {}
+            meta = doc.metadata or {}
 
             candidate_id = (
-                md.get("file_name")
-                or md.get("file_path")
-                or md.get("source")
-                or md.get("document_id")
+                meta.get("file_name")
+                or meta.get("file_path")
+                or meta.get("source")
+                or meta.get("document_id")
                 or f"Candidate_{idx}"
             )
 
             with st.expander(f"👤 Candidate #{idx} — {candidate_id}", expanded=False):
                 col1, col2 = st.columns(2)
 
+                # Candidate Info
                 with col1:
                     st.markdown("### 🧑 Candidate Information")
                     try:
                         info = extract_candidate_info(text)
                         st.info(info)
                     except Exception as e:
-                        st.warning(f"Could not extract info: {str(e)[:200]}")
+                        st.warning(f"Could not extract info: {str(e)}")
 
+                # Summary
                 with col2:
                     st.markdown("### ⭐ Professional Summary")
                     try:
                         summary = summarize_experience(text)
                         st.success(summary)
                     except Exception as e:
-                        st.warning(f"Could not generate summary: {str(e)[:200]}")
+                        st.warning(f"Could not generate summary: {str(e)}")
 
+                # Preview
                 st.markdown("### 📝 Resume Preview")
-                preview = (text[:1000] + "...") if len(text) > 1000 else text
-                st.text_area("Resume Content:", value=preview, height=200, disabled=True)
+                preview_text = text[:1000] + "..." if len(text) > 1000 else text
+                st.text_area("Content:", value=preview_text, height=200, disabled=True)
 
 st.markdown("---")
-st.caption("Powered by LlamaIndex, OpenAI Embeddings, and ChromaDB")
+st.caption("Powered by LlamaIndex • OpenAI Embeddings • ChromaDB")

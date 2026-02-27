@@ -10,9 +10,14 @@ from llama_index.core.ingestion import IngestionPipeline
 from llama_index.core.storage.docstore import SimpleDocumentStore
 from llama_index.core.node_parser import SentenceSplitter
 
+from llama_index.core.output_parsers import PydanticOutputParser
+from pydantic import BaseModel
+
 import json
 from pathlib import Path
 from collections import Counter
+from typing import List, Optional
+
 
 load_dotenv()
 
@@ -24,8 +29,9 @@ Settings.embed_model = get_embedding_model()
 Settings.chunk_size = 512
 Settings.chunk_overlap = 50
 
+
 # -----------------------------
-# Local cache for original documents
+# Cache for original documents
 # -----------------------------
 _CACHE_DIR = Path("./cache")
 _DOCS_CACHE = _CACHE_DIR / "docs.jsonl"
@@ -35,29 +41,35 @@ def _ensure_cache_dir() -> None:
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _save_docs_cache(documents) -> None:
-    """Persist a minimal snapshot of documents (text + metadata + doc_id)."""
+def _save_docs_cache(documents: List[Document]) -> None:
+    """Save a minimal snapshot of documents to disk (text + metadata + doc_id)."""
     _ensure_cache_dir()
     with _DOCS_CACHE.open("w", encoding="utf-8") as f:
         for doc in documents:
-            payload = {
-                "doc_id": getattr(doc, "doc_id", None),
-                "text": getattr(doc, "text", "") or "",
-                "metadata": getattr(doc, "metadata", {}) or {},
-            }
+            try:
+                payload = {
+                    "doc_id": doc.doc_id,
+                    "text": doc.text or "",
+                    "metadata": doc.metadata or {},
+                }
+            except Exception:
+                # Fallback if Document implementation differs
+                payload = {
+                    "doc_id": None,
+                    "text": "",
+                    "metadata": {},
+                }
             f.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
-def _load_docs_cache():
-    """Reconstruct a list of LlamaIndex Document objects from cache."""
+def _load_docs_cache() -> Optional[List[Document]]:
+    """Rebuild cached documents into LlamaIndex Document objects."""
     if not _DOCS_CACHE.exists():
         return None
-    docs = []
+
+    docs: List[Document] = []
     with _DOCS_CACHE.open("r", encoding="utf-8") as f:
         for line in f:
-            line = line.strip()
-            if not line:
-                continue
             payload = json.loads(line)
             doc = Document(
                 text=payload.get("text", ""),
@@ -68,144 +80,143 @@ def _load_docs_cache():
     return docs
 
 
-def _split_text_full(text: str, chunk_size: int = 2000, overlap: int = 200):
-    """Split text into chunks suitable for map-reduce prompts."""
+def _split_text_full(text: str, chunk_size: int = 2000, overlap: int = 200) -> List[str]:
+    """Split a full resume text into chunks suitable for map-reduce prompts."""
     splitter = SentenceSplitter(chunk_size=chunk_size, chunk_overlap=overlap)
     return splitter.split_text(text or "")
 
 
+# ============================================================
+#   Pydantic models for structured extraction
+# ============================================================
+
+class CandidateInfo(BaseModel):
+    name: str
+    title: str
+    years_experience: Optional[float] = None
+
+
+candidate_info_parser = PydanticOutputParser(CandidateInfo)
+
+
 def extract_candidate_info(text: str) -> str:
     """
-    Extract name, professional title, and years of experience across the FULL resume.
-    Implements a map-reduce approach over text chunks and returns a concise plain-text summary.
+    Extract name, professional title, and years of experience across the FULL resume
+    using map-reduce + PydanticOutputParser for strict structured output.
+
+    Note: In LlamaIndex 0.14.x, `PydanticOutputParser.format()` takes a single string;
+    it already includes schema instructions internally, so we do not inject schema ourselves.
     """
     chunks = _split_text_full(text)
-    partials = []
+    partials: List[CandidateInfo] = []
 
     for i, chunk in enumerate(chunks, 1):
-        prompt = f"""
-Extract the following fields from the resume fragment #{i} and return STRICT JSON:
+        prompt = candidate_info_parser.format(
+            f"""
+Extract the following candidate information from the resume fragment.
 
-{{
-  "name": string (or "Not found"),
-  "title": string (general professional title/role if possible),
-  "years_experience": number or string (estimated years of professional experience)
-}}
+Required fields:
+- name (full name if possible; use "Not found" if missing)
+- title (general professional role, e.g., "Software Engineer" or "Data Scientist")
+- years_experience (float number of years; estimate if ambiguous, or null if unknown)
 
-Fragment:
+Fragment #{i}:
 {chunk}
-        """.strip()
-
-        resp = llm.complete(prompt)
-        raw = (resp.text or "").strip()
-
-        # Robust JSON parsing with graceful fallback
-        try:
-            data = json.loads(raw)
-        except Exception:
-            data = {}
-            for line in raw.splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    data[k.strip().strip('"').lower()] = v.strip().strip('"')
-
-        name = (data.get("name") or "Not found").strip()
-        title = (data.get("title") or "").strip()
-        years_raw = (str(data.get("years_experience")) if data.get("years_experience") is not None else "").strip()
-
-        years_num = None
-        if years_raw:
-            try:
-                years_num = float(years_raw)
-            except Exception:
-                # Try to find a number inside the string
-                import re
-                m = re.search(r"(\d+(?:\.\d+)?)", years_raw)
-                if m:
-                    try:
-                        years_num = float(m.group(1))
-                    except Exception:
-                        years_num = None
-
-        partials.append(
-            {"name": name, "title": title, "years": years_num, "years_raw": years_raw}
+""".strip()
         )
 
-    # Reduce: majority vote for name & title; max years across chunks
-    names = [p["name"] for p in partials if p["name"] and p["name"].lower() != "not found"]
-    titles = [p["title"] for p in partials if p["title"]]
-    years_values = [p["years"] for p in partials if p["years"] is not None]
+        resp = llm.complete(prompt)
+        try:
+            parsed: CandidateInfo = candidate_info_parser.parse(resp.text)
+            partials.append(parsed)
+        except Exception:
+            # Skip malformed chunks
+            continue
+
+    if not partials:
+        return (
+            "Full name: Not found\n"
+            "Profession/Title: Not found\n"
+            "Years of experience: Not found"
+        )
+
+    names = [p.name for p in partials if p.name and p.name.lower() != "not found"]
+    titles = [p.title for p in partials if p.title]
+    years = [p.years_experience for p in partials if p.years_experience is not None]
 
     final_name = Counter(names).most_common(1)[0][0] if names else "Not found"
     final_title = Counter(titles).most_common(1)[0][0] if titles else "Not found"
-    final_years = max(years_values) if years_values else "Not found"
+    final_years = max(years) if years else "Not found"
 
-    lines = [
-        f"Full name: {final_name}",
-        f"\nProfession/Title: {final_title}",
-        f"\nYears of experience: {final_years}",
-    ]
-    return "\n".join(lines)
+    return (
+        f"Full name: {final_name}\n"
+        f"Profession/Title: {final_title}\n"
+        f"Years of experience: {final_years}"
+    )
 
 
 def summarize_experience(text: str) -> str:
     """
-    Create a concise professional summary across the FULL resume using map-reduce.
-    Output: 3–4 sentences focused on key skills, achievements, and areas of expertise.
+    Create a 3–4 sentence professional summary over the FULL resume using map-reduce.
     """
     chunks = _split_text_full(text)
-    mini_summaries = []
+    mini_summaries: List[str] = []
 
     for i, chunk in enumerate(chunks, 1):
         prompt = f"""
-From resume fragment #{i}, write a 1–2 sentence micro-summary of the candidate's skills,
-achievements, and areas of expertise. Be factual and avoid repetition.
+Write a 1–2 sentence micro-summary of the candidate's experience based on the fragment below.
+Be factual and avoid redundancies. Focus on skills, achievements, and core expertise.
 
-Fragment:
+Fragment #{i}:
 {chunk}
         """.strip()
 
         resp = llm.complete(prompt)
-        mini = (resp.text or "").strip()
-        if mini:
-            mini_summaries.append(mini)
+        micro = (resp.text or "").strip()
+        if micro:
+            mini_summaries.append(micro)
 
-    # Reduce step: merge micro-summaries into a final 3–4 sentence summary
-    joined = "\n".join(f"- {m}" for m in mini_summaries[:30])  # limit to keep prompt size under control
+    if not mini_summaries:
+        return "No summary available."
+
+    bullets = "\n".join(f"- {m}" for m in mini_summaries[:30])
+
     reduce_prompt = f"""
-You are given a set of factual bullets derived from a candidate's resume.
-Write a final professional summary in 3–4 sentences that emphasizes:
-- key skills,
-- main achievements,
-- core areas of expertise.
-
-Use only the information in the bullets and avoid redundancy.
+You are given factual bullets extracted from the candidate's resume.
+Write a final 3–4 sentence professional summary highlighting:
+- key strengths,
+- core expertise,
+- and main achievements.
+Use only the information provided, avoid repetition and generic filler.
 
 Bullets:
-{joined}
+{bullets}
     """.strip()
 
-    final_resp = llm.complete(reduce_prompt)
-    return (final_resp.text or "").strip()
+    final = llm.complete(reduce_prompt)
+    return (final.text or "").strip()
 
+
+# ============================================================
+#   Main ingestion pipeline with caching
+# ============================================================
 
 def run_pipeline(force_reindex: bool = False):
     """
-    Main ingestion pipeline:
-      - If a vector store with embeddings exists and docs cache is present → reuse it (no reindex).
-      - Otherwise, load, chunk, embed, and persist; then build index.
-      - If force_reindex=True, reset the vector store and rebuild from scratch.
+    Build or reuse the vector index.
 
-    Returns:
-        index (VectorStoreIndex): built on top of the vector store & storage context
-        documents (list[Document]): original resume documents for the Browse tab
+    Logic:
+    - If embeddings exist AND documents cache exists AND force_reindex=False → reuse.
+    - Otherwise, rebuild embeddings and cache.
     """
-    print("[1/6] Attaching vector store...")
+    print("[1/6] Attaching vector store…")
     vector_store, collection = create_vector_store()
 
+    # Reuse existing store if possible
     if (not force_reindex) and has_embeddings(collection) and _DOCS_CACHE.exists():
         print("[✓] Reusing existing embeddings and cached documents.")
         documents = _load_docs_cache() or []
+
         storage_context = StorageContext.from_defaults(vector_store=vector_store)
         index = VectorStoreIndex.from_vector_store(
             vector_store=vector_store,
@@ -213,32 +224,38 @@ def run_pipeline(force_reindex: bool = False):
         )
         return index, documents
 
+    # Forced rebuild
     if force_reindex:
-        print("[!] Force reindex requested — resetting vector store...")
+        print("[!] Force reindex: resetting vector store…")
         vector_store, collection = reset_vector_store()
 
-    print("[2/6] Loading resumes from disk...")
+    # Load resumes
+    print("[2/6] Loading resumes…")
     documents = load_resumes()
-    print(f"      Loaded {len(documents)} resume documents")
+    print(f"      Loaded {len(documents)} documents")
 
-    print("[3/6] Creating ingestion pipeline (chunking + embeddings)...")
+    # Chunk + Embed
+    print("[3/6] Creating ingestion pipeline…")
     docstore = SimpleDocumentStore()
+
     pipeline = IngestionPipeline(
         transformations=[
-            get_chunker(),          # Sentence-based splitting
-            Settings.embed_model,   # Embeddings
+            get_chunker(),         # sentence-based splitting
+            Settings.embed_model,  # embeddings
         ],
         vector_store=vector_store,
         docstore=docstore,
     )
 
-    print("[4/6] Running pipeline (this may take a while)...")
+    print("[4/6] Running ingestion pipeline…")
     nodes = pipeline.run(documents=documents, show_progress=True)
 
-    print("[5/6] Caching original documents (text + metadata)...")
+    # Save cache
+    print("[5/6] Saving documents cache…")
     _save_docs_cache(documents)
 
-    print("[6/6] Building index from vector store...")
+    # Build index
+    print("[6/6] Building index…")
     storage_context = StorageContext.from_defaults(
         vector_store=vector_store,
         docstore=docstore,
@@ -249,8 +266,8 @@ def run_pipeline(force_reindex: bool = False):
     )
 
     try:
-        print(f"      Total nodes created: {len(nodes)}")
-        print(f"      Total embeddings in database: {collection.count()}")
+        print(f"      Total nodes: {len(nodes)}")
+        print(f"      Total embeddings: {collection.count()}")
     except Exception:
         pass
 
